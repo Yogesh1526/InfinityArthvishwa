@@ -3,6 +3,7 @@ import { MatSort } from '@angular/material/sort';
 import { MatTableDataSource } from '@angular/material/table';
 import { PersonalDetailsService } from 'src/app/services/PersonalDetailsService';
 import { ToastService } from 'src/app/services/toast.service';
+import { todayDateInput, toPaymentDateTime } from 'src/app/shared-utils/payment-date.util';
 import { resolveScheduleRebateSuggestion } from '../../schedule-rebate.util';
 import {
   buildInterestInstallmentOptions,
@@ -37,7 +38,22 @@ export class RepaymentScheduleSummaryComponent implements OnInit, OnChanges, Aft
   /** Pay-interest popup state (interest payment only) */
   showPayPopup = false;
   selectedPayRow: any = null;
-  applyRebate = false;
+  /** Date the customer paid (yyyy-MM-dd), chosen in the popup */
+  paymentDate = '';
+  /** Empty until staff choose how the customer paid */
+  paymentMode = '';
+  readonly paymentModes = [
+    { value: 'CASH', label: 'Cash' },
+    { value: 'NEFT', label: 'NEFT/RTGS' },
+    { value: 'UPI', label: 'UPI' },
+    { value: 'CHEQUE', label: 'Cheque' },
+    { value: 'DD', label: 'Demand Draft' },
+    { value: 'ONLINE', label: 'Online Banking' }
+  ];
+  readonly todayDateInput = todayDateInput;
+  /** Interest and rebate for the chosen date, calculated by the backend */
+  interestDue: { interestAmount: number; rebateAmount: number; payableAmount: number; late: boolean } | null = null;
+  interestDueError = '';
   /** Row id currently downloading interest receipt */
   downloadingReceiptRowId: number | null = null;
 
@@ -106,6 +122,10 @@ export class RepaymentScheduleSummaryComponent implements OnInit, OnChanges, Aft
     return remainingInterestForScheduleRow(row) <= 0;
   }
 
+  isPartPaid(row: any): boolean {
+    return String(row?.paymentPaidStatus || '').toUpperCase() === 'PRINCIPLE_PART_PAYMENT_PAID';
+  }
+
   /** Show download for paid interest installments */
   canDownloadInterestReceipt(row: any): boolean {
     return !!row?.id && String(row.paymentPaidStatus || '').toUpperCase() === 'INTEREST_PAID';
@@ -164,9 +184,17 @@ export class RepaymentScheduleSummaryComponent implements OnInit, OnChanges, Aft
       error: (err: any) => {
         this.downloadingReceiptRowId = null;
         console.error('Error downloading interest receipt:', err);
-        this.toastService.showError(
-          err?.error?.message || err?.message || 'Failed to download interest payment receipt.'
-        );
+        const fallback = 'Failed to download interest payment receipt.';
+        if (err?.error instanceof Blob) {
+          // The server's message arrives as a file because the request expects a PDF
+          err.error.text().then((text: string) => {
+            let message = fallback;
+            try { message = JSON.parse(text)?.message || fallback; } catch { /* not JSON */ }
+            this.toastService.showError(message);
+          });
+          return;
+        }
+        this.toastService.showError(err?.error?.message || err?.message || fallback);
       }
     });
   }
@@ -214,32 +242,32 @@ export class RepaymentScheduleSummaryComponent implements OnInit, OnChanges, Aft
     return 0;
   }
 
-  private isOverdueOrDueToday(row: any): boolean {
-    const dueRaw = row?.interestPayDueDate;
-    const due = dueRaw ? new Date(dueRaw) : null;
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    return !due || isNaN(due.getTime()) || due.getTime() <= today.getTime();
-  }
-
-  /**
-   * Rebate used by backend resolveRebateAmount:
-   * - applyRebate true → request rebate or monthly rebate
-   * - applyRebate false → 0 if overdue/due today, else monthly rebate
-   */
-  getEffectiveRebateAmount(row: any, applyRebate: boolean): number {
-    const monthlyRebate = this.num(row?.monthlyRebateInterestAmount);
-    if (applyRebate) {
-      return monthlyRebate;
+  onPaymentDateChange(): void {
+    const row = this.selectedPayRow;
+    const date = this.paymentDate;
+    this.interestDue = null;
+    this.interestDueError = '';
+    if (!row) return;
+    if (!date) {
+      this.interestDueError = 'Select the date the customer paid.';
+      return;
     }
-    return this.isOverdueOrDueToday(row) ? 0 : monthlyRebate;
-  }
-
-  /** Amount customer must pay after effective rebate */
-  getPayableInterestAmount(row: any, applyRebate: boolean = false): number {
-    const gross = this.getGrossInterestAmount(row);
-    const rebate = this.getEffectiveRebateAmount(row, applyRebate);
-    return Math.max(0, Math.ceil(gross - rebate));
+    // Ignore a reply that belongs to an earlier date or another installment
+    const isCurrent = () => this.selectedPayRow === row && this.paymentDate === date;
+    this.personalService.getInterestDue(row.id, this.customerId, this.loanAccountNumber, date).subscribe({
+      next: (res: any) => {
+        if (!isCurrent()) return;
+        if (res?.code === 200 && res?.data) {
+          this.interestDue = res.data;
+        } else {
+          this.interestDueError = res?.message || 'Could not calculate the interest for this date.';
+        }
+      },
+      error: (err: any) => {
+        if (!isCurrent()) return;
+        this.interestDueError = err?.error?.message || 'Could not calculate the interest for this date.';
+      }
+    });
   }
 
   openPayPopup(row: any): void {
@@ -251,8 +279,10 @@ export class RepaymentScheduleSummaryComponent implements OnInit, OnChanges, Aft
       return;
     }
     this.selectedPayRow = row;
-    this.applyRebate = false;
+    this.paymentDate = todayDateInput();
+    this.paymentMode = '';
     this.showPayPopup = true;
+    this.onPaymentDateChange();
   }
 
   closePayPopup(): void {
@@ -261,7 +291,6 @@ export class RepaymentScheduleSummaryComponent implements OnInit, OnChanges, Aft
     }
     this.showPayPopup = false;
     this.selectedPayRow = null;
-    this.applyRebate = false;
   }
 
   /** Submit payInterestAmount from popup */
@@ -271,31 +300,28 @@ export class RepaymentScheduleSummaryComponent implements OnInit, OnChanges, Aft
       return;
     }
 
-    const interestAmount = this.getGrossInterestAmount(row);
-    const payableAmount = this.getPayableInterestAmount(row, this.applyRebate);
-
-    if (interestAmount <= 0 || payableAmount <= 0) {
-      this.toastService.showWarning('No interest due for this installment.');
+    const due = this.interestDue;
+    if (!due || due.payableAmount <= 0) {
+      this.toastService.showWarning(this.interestDueError || 'No interest due for this installment.');
       return;
     }
 
-    const now = new Date();
-    const pad = (n: number) => String(n).padStart(2, '0');
-    const paymentPaidDate =
-      `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}` +
-      `T${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+    if (!this.paymentMode) {
+      this.toastService.showWarning('Please select the payment mode.');
+      return;
+    }
 
-    // Match backend PayInterestRequest — paidInterestAmount is gross; rebate applied when applyRebate is true
+    // Backend decides interest and rebate again from paymentPaidDate before saving
     const payload = {
       id: Number(row.id),
-      paymentMode: 'CASH',
-      interestAmount,
-      paidInterestAmount: interestAmount,
-      rebateAmount: this.applyRebate ? this.num(row?.monthlyRebateInterestAmount) : 0.0,
-      applyRebate: this.applyRebate === true,
+      paymentMode: this.paymentMode,
+      interestAmount: due.interestAmount,
+      paidInterestAmount: due.payableAmount,
+      rebateAmount: due.rebateAmount,
+      applyRebate: due.rebateAmount > 0,
       customerId: this.customerId,
       loanAccountNo: this.loanAccountNumber,
-      paymentPaidDate
+      paymentPaidDate: toPaymentDateTime(this.paymentDate)
     };
 
     this.payingRowId = Number(row.id);
@@ -307,7 +333,6 @@ export class RepaymentScheduleSummaryComponent implements OnInit, OnChanges, Aft
           this.toastService.showSuccess(res?.message || 'Interest paid successfully.');
           this.showPayPopup = false;
           this.selectedPayRow = null;
-          this.applyRebate = false;
           this.loadData();
         } else {
           this.toastService.showError(res?.message || 'Failed to pay interest amount.');
@@ -492,6 +517,14 @@ export class RepaymentScheduleSummaryComponent implements OnInit, OnChanges, Aft
       return false;
     }
     return true;
+  }
+
+  getRowPaymentTypeLabel(row: any): string {
+    if (row?.paymentType === 'PART_PAYMENT') {
+      return row.paymentPaidStatus === 'INTEREST_PAID' ? 'Interest (from part payment)' : 'Part payment';
+    }
+    if (row?.paymentType === 'INTEREST_PAYMENT') return 'Interest payment';
+    return row?.paymentType || '–';
   }
 
   getPaymentTypeLabel(): string {
