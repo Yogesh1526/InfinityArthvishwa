@@ -550,8 +550,10 @@ export class PersonalDetailsService {
   }
 
   // Outstanding Loan Amount APIs
-  getOutstandingLoanAmountDetails(customerId: string, loanAccountNumber: string): Observable<any> {
-    return this.http.get(`${this.baseUrl}/outstanding-loan-amount/getOutstandingLoanAmountDetails/${customerId}/${loanAccountNumber}`);
+  getOutstandingLoanAmountDetails(customerId: string, loanAccountNumber: string, releaseDate?: string): Observable<any> {
+    return this.http.get(`${this.baseUrl}/outstanding-loan-amount/getOutstandingLoanAmountDetails/${customerId}/${loanAccountNumber}`, {
+      params: releaseDate ? { releaseDate } : {}
+    });
   }
 
   saveOutstandingLoanAmountDetails(payload: any): Observable<any> {
@@ -612,11 +614,17 @@ export class PersonalDetailsService {
     return this.http.post(`${this.baseUrl}/part-payment-emi-payment/SaveRepaymentScheduleDetails`, scheduleData);
   }
 
+  /** Interest and principal split of a part payment. Saves nothing. */
+  previewPartPayment(payload: { loanAccountNumber: string; customerId: string; paymentAmount: number; paymentDate: string }): Observable<any> {
+    return this.http.post(`${this.baseUrl}/part-payment-emi-payment/partPaymentPreview`, payload);
+  }
+
   payPartPaymentAndInterestAmount(payload: {
     loanAccountNumber: string;
     customerId: string;
     paymentAmount: number;
     paymentType: 'PART_PAYMENT' | 'INTEREST_PAYMENT';
+    paymentMode: string;
     paymentDate: string;
     rebateAmount?: number | null;
     rebateReason?: string | null;
@@ -628,6 +636,13 @@ export class PersonalDetailsService {
     waiverInterestDueDate?: string | null;
   }): Observable<any> {
     return this.http.post(`${this.baseUrl}/part-payment-emi-payment/payPartPaymentAndInterestAmount`, payload);
+  }
+
+  /** Interest and rebate for an installment if paid on paymentDate (yyyy-MM-dd). Saves nothing. */
+  getInterestDue(id: number, customerId: string, loanAccountNo: string, paymentDate: string): Observable<any> {
+    return this.http.get(`${this.baseUrl}/part-payment-emi-payment/interestDue/${id}`, {
+      params: { customerId, loanAccountNo, paymentDate }
+    });
   }
 
   /** Pay interest for a single repayment-schedule installment row */

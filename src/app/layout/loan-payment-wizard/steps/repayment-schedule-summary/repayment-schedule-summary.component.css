@@ -301,8 +301,24 @@
   font-variant-numeric: tabular-nums;
 }
 
-.pay-rebate-check {
-  margin-top: 4px;
+.pay-popup-date {
+  padding: 6px 10px;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  font: inherit;
+  font-size: 0.875rem;
+  color: #0f172a;
+}
+
+.pay-popup-note {
+  margin: 0;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  color: #15803d;
+}
+
+.pay-popup-note.late {
+  color: #b91c1c;
 }
 
 .pay-popup-payable {

@@ -1,7 +1,9 @@
 import { Component, Input, Output, EventEmitter, OnInit, OnChanges, SimpleChanges } from '@angular/core';
-import { AbstractControl, FormBuilder, FormGroup, ValidationErrors, Validators } from '@angular/forms';
+import { FormBuilder, FormGroup, Validators } from '@angular/forms';
+import { Subscription } from 'rxjs';
 import { PersonalDetailsService } from 'src/app/services/PersonalDetailsService';
 import { ToastService } from 'src/app/services/toast.service';
+import { todayDateInput, toPaymentDateTime } from 'src/app/shared-utils/payment-date.util';
 
 @Component({
   selector: 'app-payment-details',
@@ -17,10 +19,15 @@ export class PaymentDetailsComponent implements OnInit, OnChanges {
 
   Math = Math;
   paymentForm!: FormGroup;
+  readonly todayDateInput = todayDateInput;
   isLoading = false;
   isPaymentProcessed = false;
   isSaved = false;
   savedData: any = null;
+  /** Amount to close the loan on the chosen payment date, calculated by the backend */
+  releaseDue: { totalOutstandingAmount: number; rebateAmount: number } | null = null;
+  releaseDueError = '';
+  private releaseDueSub?: Subscription;
 
   paymentModes = [
     { value: 'CASH', label: 'Cash' },
@@ -46,105 +53,62 @@ export class PaymentDetailsComponent implements OnInit, OnChanges {
     this.initForm();
     this.restoreSavedState();
     this.loadExistingPayment();
+    this.loadReleaseDue();
   }
 
   /**
-   * Same figure as Outstanding Details "Total Outstanding Amount" (API field), not schedule-table-derived totals.
+   * Full amount to close the loan on the chosen payment date, before any rebate.
    */
   getTotalOutstandingAmountDue(): number {
-    const d = this.outstandingData;
+    const d = this.releaseDue ?? this.outstandingData;
     if (!d) return 0;
     const raw = d.totalOutstandingAmount ?? d.totalOutstanding;
     const n = Number(raw);
     return !isNaN(n) && n >= 0 ? n : 0;
   }
 
-  /** Amount Due card: net after rebate when rebate applies, else gross total outstanding. */
-  getDisplayAmountDue(): number {
-    if (this.paymentForm?.get('applyRebate')?.value && this.getRebateAmountNumber() > 0) {
-      return this.getNetAmountDue();
-    }
-    return this.getTotalOutstandingAmountDue();
+  /** Rebate for the current month on the chosen date; 0 when that month is overdue or already paid. */
+  getAvailableRebate(): number {
+    return Number(this.releaseDue?.rebateAmount) || 0;
   }
 
-  /** Schedule row suggestion (from repayment schedule step / outstanding payload). */
-  getScheduleSuggestedRebate(): number {
-    const v = this.outstandingData?.scheduleSuggestedRebateAmount;
-    if (v == null || v === '') return 0;
-    const n = Number(v);
-    return !isNaN(n) && n > 0 ? n : 0;
+  /** Ask the backend what is due on the chosen payment date. */
+  private loadReleaseDue(): void {
+    this.releaseDueSub?.unsubscribe();
+    this.releaseDue = null;
+    this.releaseDueError = '';
+    const date = this.paymentForm.get('paymentDate')?.value;
+    if (this.isSaved || !date || !this.customerId || !this.loanAccountNumber) return;
+
+    this.releaseDueSub = this.personalService
+      .getOutstandingLoanAmountDetails(this.customerId, this.loanAccountNumber, date)
+      .subscribe({
+        next: (res: any) => {
+          if (res?.code === 200 && res?.data) {
+            this.releaseDue = res.data;
+            if (this.getAvailableRebate() <= 0) {
+              this.paymentForm.get('applyRebate')?.setValue(false, { emitEvent: false });
+            }
+            this.syncPaymentAmount();
+          } else {
+            this.releaseDueError = res?.message || 'Could not calculate the release amount.';
+          }
+        },
+        error: (err: any) => {
+          this.releaseDueError = err?.error?.message || 'Could not calculate the release amount.';
+        }
+      });
   }
 
-  getScheduleSuggestedRebateDueDate(): string | null {
-    return this.outstandingData?.scheduleSuggestedRebateDueDate || null;
-  }
-
-  getWaiverInterestDueDateForApi(): string | null {
-    const fromSchedule = this.getScheduleSuggestedRebateDueDate();
-    if (fromSchedule) return String(fromSchedule).trim() || null;
-    const raw = this.outstandingData?.waiverInterestDueDate;
-    if (raw == null || raw === '') return null;
-    return String(raw).trim() || null;
-  }
-
-  isScheduleRebateReadonly(): boolean {
-    return (
-      !!this.paymentForm?.get('applyRebate')?.value &&
-      this.getScheduleSuggestedRebate() > 0
-    );
-  }
-
-  private syncRebateFromScheduleIfNeeded(): void {
-    if (!this.paymentForm?.get('applyRebate')?.value || this.getScheduleSuggestedRebate() <= 0) {
-      return;
-    }
-    this.paymentForm.patchValue({ rebateAmount: this.getScheduleSuggestedRebate() }, { emitEvent: false });
-  }
-
-  /**
-   * When rebate applies, payment amount = net due after discount (same idea as loan-payment wizard).
-   */
-  private syncPaymentAmountToNetAfterRebate(): void {
-    if (!this.paymentForm?.get('applyRebate')?.value) return;
-    const payCtrl = this.paymentForm.get('paymentAmount');
-    if (!payCtrl) return;
-    const gross = this.getTotalOutstandingAmountDue();
-    let net = this.getNetAmountDue();
-    if (net > gross) net = gross;
-    const rounded = Math.round(Math.max(0, net) * 100) / 100;
-    payCtrl.setValue(rounded, { emitEvent: false });
-    payCtrl.updateValueAndValidity({ emitEvent: false });
+  /** Full amount, or the amount after rebate when the box is ticked. */
+  private syncPaymentAmount(): void {
+    this.paymentForm.get('paymentAmount')?.setValue(this.getNetAmountDue(), { emitEvent: false });
   }
 
   ngOnChanges(changes: SimpleChanges): void {
-    if (changes['outstandingData'] && this.paymentForm) {
-      this.syncRebateFromScheduleIfNeeded();
-      this.updateRebateValidators();
-      this.syncPaymentAmountToNetAfterRebate();
+    if (this.paymentForm && (changes['customerId'] || changes['loanAccountNumber'] || changes['outstandingData'])) {
+      this.loadReleaseDue();
     }
-  }
-
-  private updatePaymentAmountValidators(): void {
-    const paymentAmount = this.paymentForm?.get('paymentAmount');
-    if (!paymentAmount) return;
-    const apply = !!this.paymentForm.get('applyRebate')?.value;
-
-    if (apply) {
-      const gross = this.getTotalOutstandingAmountDue();
-      paymentAmount.setValidators([
-        Validators.required,
-        (c: AbstractControl): ValidationErrors | null => {
-          const v = Number(c.value) || 0;
-          const net = this.getNetAmountDue();
-          if (v > gross + 0.01) return { maxAmount: true };
-          if (Math.abs(v - net) > 0.02) return { mustMatchNet: true };
-          return null;
-        }
-      ]);
-    } else {
-      paymentAmount.setValidators([Validators.required, Validators.min(1)]);
-    }
-    paymentAmount.updateValueAndValidity({ emitEvent: false });
   }
 
   /**
@@ -162,89 +126,21 @@ export class PaymentDetailsComponent implements OnInit, OnChanges {
       chequeDate: [''],
       upiId: [''],
       remarks: [''],
-      paymentDate: [new Date().toISOString().split('T')[0], Validators.required],
-      applyRebate: [false],
-      rebateAmount: [null as number | null],
-      rebateReason: ['']
+      paymentDate: [todayDateInput(), Validators.required],
+      applyRebate: [false]
     });
 
     this.paymentForm.get('paymentMode')?.valueChanges.subscribe(mode => {
       this.updateValidators(mode);
     });
 
-    this.paymentForm.get('applyRebate')?.valueChanges.subscribe((checked) => {
-      if (checked) {
-        const sug = this.getScheduleSuggestedRebate();
-        if (sug > 0) {
-          this.paymentForm.patchValue({ rebateAmount: sug }, { emitEvent: false });
-        }
-      } else {
-        this.paymentForm.patchValue({ rebateAmount: null, rebateReason: '' }, { emitEvent: false });
-        this.paymentForm
-          .get('paymentAmount')
-          ?.setValue(this.getTotalOutstandingAmountDue(), { emitEvent: false });
-      }
-      this.updateRebateValidators();
-      this.syncPaymentAmountToNetAfterRebate();
-    });
-
-    this.paymentForm.get('rebateAmount')?.valueChanges.subscribe(() => {
-      if (this.paymentForm.get('applyRebate')?.value) {
-        this.syncPaymentAmountToNetAfterRebate();
-        this.updatePaymentAmountValidators();
-      }
-    });
-
-    this.paymentForm.get('paymentAmount')?.valueChanges.subscribe(() => {
-      if (this.paymentForm.get('applyRebate')?.value) {
-        this.paymentForm.get('rebateAmount')?.updateValueAndValidity({ emitEvent: false });
-      }
-    });
-
-    this.updateRebateValidators();
+    this.paymentForm.get('applyRebate')?.valueChanges.subscribe(() => this.syncPaymentAmount());
+    this.paymentForm.get('paymentDate')?.valueChanges.subscribe(() => this.loadReleaseDue());
   }
 
   /** Amount customer must pay after rebate (net due for closure). */
   getNetAmountDue(): number {
-    const base = this.getTotalOutstandingAmountDue();
-    if (!this.paymentForm.get('applyRebate')?.value) {
-      return base;
-    }
-    const rebate = Number(this.paymentForm.get('rebateAmount')?.value) || 0;
-    return Math.max(0, base - rebate);
-  }
-
-  private updateRebateValidators(): void {
-    const apply = !!this.paymentForm.get('applyRebate')?.value;
-    const rebateAmountCtrl = this.paymentForm.get('rebateAmount');
-    const rebateReasonCtrl = this.paymentForm.get('rebateReason');
-    if (!rebateAmountCtrl || !rebateReasonCtrl) return;
-
-    if (apply) {
-      rebateAmountCtrl.setValidators([
-        Validators.required,
-        Validators.min(0.01),
-        (c: AbstractControl): ValidationErrors | null => {
-          const max = this.getTotalOutstandingAmountDue();
-          const v = Number(c.value);
-          if (max > 0 && v > max) return { rebateTooHigh: true };
-          return null;
-        }
-      ]);
-      rebateReasonCtrl.setValidators([
-        Validators.required,
-        Validators.minLength(5),
-        Validators.maxLength(500)
-      ]);
-    } else {
-      rebateAmountCtrl.clearValidators();
-      rebateReasonCtrl.clearValidators();
-      rebateAmountCtrl.setValue(null);
-      rebateReasonCtrl.setValue('');
-    }
-    rebateAmountCtrl.updateValueAndValidity({ emitEvent: false });
-    rebateReasonCtrl.updateValueAndValidity({ emitEvent: false });
-    this.updatePaymentAmountValidators();
+    return Math.max(0, this.getTotalOutstandingAmountDue() - this.getRebateAmountNumber());
   }
 
   /**
@@ -276,18 +172,12 @@ export class PaymentDetailsComponent implements OnInit, OnChanges {
    * Patch form with saved data from API
    */
   patchFormWithSavedData(data: any): void {
-    const applyRebate = !!(data.applyRebate ?? (Number(data.rebateAmount) > 0));
     this.paymentForm.patchValue({
       paymentMode: data.paymentMode || '',
       paymentAmount: data.repaymentAmount || 0,
-      paymentDate: data.paymentDate || new Date().toISOString().split('T')[0],
-      applyRebate,
-      rebateAmount: data.rebateAmount != null ? Number(data.rebateAmount) : null,
-      rebateReason: data.rebateReason || ''
-    });
+      paymentDate: data.paymentDate ? String(data.paymentDate).slice(0, 10) : todayDateInput()
+    }, { emitEvent: false });
     this.savedData = data;
-    this.updateRebateValidators();
-    this.syncPaymentAmountToNetAfterRebate();
   }
 
   /**
@@ -340,14 +230,11 @@ export class PaymentDetailsComponent implements OnInit, OnChanges {
   }
 
   /**
-   * Process enabled when amount rules satisfied (net due when rebate, else at least total outstanding).
+   * True when the backend amount is loaded and the payment covers it.
    */
   isAmountMatching(): boolean {
     const paymentAmount = Number(this.paymentForm.get('paymentAmount')?.value) || 0;
-    if (!this.paymentForm.get('applyRebate')?.value) {
-      return paymentAmount >= this.getTotalOutstandingAmountDue();
-    }
-    return Math.abs(paymentAmount - this.getNetAmountDue()) < 0.02;
+    return !!this.releaseDue && paymentAmount >= this.getNetAmountDue() - 0.01;
   }
 
   /**
@@ -359,8 +246,7 @@ export class PaymentDetailsComponent implements OnInit, OnChanges {
   }
 
   getRebateAmountNumber(): number {
-    if (!this.paymentForm.get('applyRebate')?.value) return 0;
-    return Number(this.paymentForm.get('rebateAmount')?.value) || 0;
+    return this.paymentForm?.get('applyRebate')?.value ? this.getAvailableRebate() : 0;
   }
 
   /**
@@ -386,20 +272,8 @@ export class PaymentDetailsComponent implements OnInit, OnChanges {
       return;
     }
 
-    const applyRebate = !!this.paymentForm.get('applyRebate')?.value;
-    const rebateAmount = applyRebate ? Number(this.paymentForm.get('rebateAmount')?.value) || 0 : null;
-    const rebateReason = applyRebate ? (this.paymentForm.get('rebateReason')?.value || '').trim() : null;
-    const waiverDue = applyRebate ? this.getWaiverInterestDueDateForApi() : null;
-    const waiverFlag: 'Yes' | 'No' = applyRebate ? 'Yes' : 'No';
-
-    if (applyRebate && (!rebateReason || rebateReason.length < 5)) {
-      this.toastService.showWarning('Please enter a rebate reason (at least 5 characters).');
-      return;
-    }
-    if (applyRebate && (!rebateAmount || rebateAmount <= 0)) {
-      this.toastService.showWarning('Please enter a valid rebate amount.');
-      return;
-    }
+    const rebateAmount = this.getRebateAmountNumber();
+    const waiverFlag: 'Yes' | 'No' = rebateAmount > 0 ? 'Yes' : 'No';
 
     this.isLoading = true;
 
@@ -410,16 +284,19 @@ export class PaymentDetailsComponent implements OnInit, OnChanges {
       paymentMode: this.paymentForm.get('paymentMode')?.value,
       paymentType: 'Total Repayment',
       paymentStatus: 'SUCCESS',
-      rebateAmount: applyRebate ? rebateAmount : null,
-      rebateReason: applyRebate ? rebateReason : null,
-      waiverFlag,
-      discountAmount: applyRebate ? rebateAmount : null,
-      waiverInterestDueDate: waiverDue
+      paymentDate: toPaymentDateTime(this.paymentForm.get('paymentDate')?.value),
+      rebateAmount: rebateAmount || null,
+      waiverFlag
     };
 
     this.personalService.saveRepaymentDetails(payload).subscribe({
       next: (res: any) => {
         this.isLoading = false;
+        const code = res?.code ?? 200;
+        if (code !== 200 && code !== 201) {
+          this.toastService.showError(res?.message || 'Failed to process payment. Please try again.');
+          return;
+        }
         this.savedData = { ...payload, ...(res?.data && typeof res.data === 'object' ? res.data : {}) };
         this.markAsSaved();
         this.persistSavedState();
@@ -496,11 +373,4 @@ export class PaymentDetailsComponent implements OnInit, OnChanges {
     return field ? field.invalid && field.touched : false;
   }
 
-  formatScheduleDueShort(): string {
-    const d = this.getScheduleSuggestedRebateDueDate();
-    if (!d) return '';
-    const dt = new Date(d);
-    if (isNaN(dt.getTime())) return '';
-    return dt.toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' });
-  }
 }

@@ -3,6 +3,8 @@
  * When totalInterestDueAmount is 0 (common for future months in API), falls back to monthlyInterestAmount.
  */
 export function remainingInterestForScheduleRow(row: any): number {
+  // A settled installment can be paid for less than its interest because of the rebate
+  if (String(row?.paymentPaidStatus || '').toUpperCase() === 'INTEREST_PAID') return 0;
   const num = (v: any) => (v != null && v !== '' ? Number(v) : 0);
   const totalDue = num(row.totalInterestDueAmount);
   const monthly = num(row.monthlyInterestAmount);

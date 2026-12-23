@@ -53,7 +53,7 @@
                 <div class="form-section">
                   <label class="form-label">Payment date <span class="req">*</span></label>
                   <mat-form-field appearance="outline" class="full-width dense-field">
-                    <input matInput type="date" formControlName="paymentDate">
+                    <input matInput type="date" [max]="todayDateInput()" formControlName="paymentDate">
                     <mat-error *ngIf="isFieldInvalid('paymentDate')">Required</mat-error>
                   </mat-form-field>
                 </div>
@@ -77,7 +77,7 @@
               <div class="form-section">
                 <label class="form-label">Payment date <span class="req">*</span></label>
                 <mat-form-field appearance="outline" class="full-width dense-field">
-                  <input matInput type="date" formControlName="paymentDate">
+                  <input matInput type="date" [max]="todayDateInput()" formControlName="paymentDate">
                   <mat-error *ngIf="isFieldInvalid('paymentDate')">Required</mat-error>
                 </mat-form-field>
               </div>
@@ -291,6 +291,7 @@
               <span>{{ getAmountInfo().label }}</span>
               <strong>{{ formatCurrency(getAmountInfo().amount) }}</strong>
             </div>
+            <p class="sidebar-msg error" *ngIf="partPreviewError">{{ partPreviewError }}</p>
             <p class="sidebar-msg error"
                *ngIf="paymentType === 'INTEREST_PAYMENT' && (paymentForm.get('paymentAmount')?.value || 0) > getMaxAmount()">
               Amount cannot exceed interest due after rebate plus principal outstanding ({{ formatCurrency(getMaxAmount()) }}).

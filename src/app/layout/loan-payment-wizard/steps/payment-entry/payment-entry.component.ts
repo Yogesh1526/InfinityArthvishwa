@@ -1,7 +1,10 @@
-import { Component, Input, Output, EventEmitter, OnInit, OnChanges, SimpleChanges } from '@angular/core';
+import { Component, Input, Output, EventEmitter, OnInit, OnChanges, OnDestroy, SimpleChanges } from '@angular/core';
 import { AbstractControl, FormBuilder, FormGroup, ValidationErrors, Validators } from '@angular/forms';
+import { Subscription, of } from 'rxjs';
+import { catchError, debounceTime, distinctUntilChanged, map, startWith, switchMap, tap } from 'rxjs/operators';
 import { PersonalDetailsService } from 'src/app/services/PersonalDetailsService';
 import { ToastService } from 'src/app/services/toast.service';
+import { todayDateInput, toPaymentDateTime } from 'src/app/shared-utils/payment-date.util';
 import { resolveScheduleRebateSuggestion } from '../../schedule-rebate.util';
 import { buildInterestInstallmentOptions } from '../../schedule-interest.util';
 
@@ -10,7 +13,7 @@ import { buildInterestInstallmentOptions } from '../../schedule-interest.util';
   templateUrl: './payment-entry.component.html',
   styleUrls: ['./payment-entry.component.css']
 })
-export class PaymentEntryComponent implements OnInit, OnChanges {
+export class PaymentEntryComponent implements OnInit, OnChanges, OnDestroy {
   @Input() customerId!: string;
   @Input() loanAccountNumber!: string;
   @Input() paymentType: 'PART_PAYMENT' | 'INTEREST_PAYMENT' | '' = '';
@@ -20,6 +23,11 @@ export class PaymentEntryComponent implements OnInit, OnChanges {
 
   Math = Math;
   paymentForm!: FormGroup;
+  readonly todayDateInput = todayDateInput;
+  /** Split of the entered part payment, calculated by the backend for the chosen date */
+  partPreview: { interestAmount: number; principalAmount: number; newPrincipal: number } | null = null;
+  partPreviewError = '';
+  private partPreviewSub?: Subscription;
   isLoading = false;
   isPaymentProcessed = false;
 
@@ -46,6 +54,10 @@ export class PaymentEntryComponent implements OnInit, OnChanges {
 
   ngOnInit(): void {
     this.initForm();
+  }
+
+  ngOnDestroy(): void {
+    this.partPreviewSub?.unsubscribe();
   }
 
   ngOnChanges(changes: SimpleChanges): void {
@@ -94,7 +106,7 @@ export class PaymentEntryComponent implements OnInit, OnChanges {
       chequeDate: [''],
       upiId: [''],
       remarks: [''],
-      paymentDate: [new Date().toISOString().split('T')[0], Validators.required],
+      paymentDate: [todayDateInput(), Validators.required],
       applyRebate: [false],
       rebateAmount: [null as number | null],
       rebateReason: [''],
@@ -193,6 +205,44 @@ export class PaymentEntryComponent implements OnInit, OnChanges {
         this.paymentForm.get('rebateAmount')?.updateValueAndValidity({ emitEvent: false });
       }
     });
+
+    this.partPreviewSub?.unsubscribe();
+    if (this.paymentType === 'PART_PAYMENT') {
+      this.partPreviewSub = this.paymentForm.valueChanges
+        .pipe(
+          startWith(null),
+          map(() => ({
+            amount: Number(this.paymentForm.get('paymentAmount')?.value) || 0,
+            date: this.paymentForm.get('paymentDate')?.value || ''
+          })),
+          distinctUntilChanged((a, b) => a.amount === b.amount && a.date === b.date),
+          tap(() => {
+            this.partPreview = null;
+            this.partPreviewError = '';
+          }),
+          debounceTime(300),
+          switchMap(({ amount, date }) =>
+            amount > 0 && date
+              ? this.personalService
+                  .previewPartPayment({
+                    loanAccountNumber: this.loanAccountNumber,
+                    customerId: this.customerId,
+                    paymentAmount: amount,
+                    paymentDate: `${date}T00:00:00`
+                  })
+                  .pipe(catchError((err) => of({ code: 500, message: err?.error?.message })))
+              : of(null)
+          )
+        )
+        .subscribe((res: any) => {
+          if (!res) return;
+          if (res.code === 200 && res.data) {
+            this.partPreview = res.data;
+          } else {
+            this.partPreviewError = res.message || 'Could not calculate this payment.';
+          }
+        });
+    }
 
     this.updateValidators('');
     this.rebuildBackwardInstallmentOptions();
@@ -481,6 +531,7 @@ export class PaymentEntryComponent implements OnInit, OnChanges {
   /** Process button — amount rules + form valid (payment is clamped after rebate so this stays consistent). */
   canProcessPayment(): boolean {
     if (!this.paymentForm) return false;
+    if (this.paymentType === 'PART_PAYMENT' && !this.partPreview) return false;
     return this.isAmountValid() && this.paymentForm.valid;
   }
 
@@ -702,7 +753,7 @@ export class PaymentEntryComponent implements OnInit, OnChanges {
     }
 
     // Part payment
-    const remaining = this.getPrincipalOutstanding() - amount;
+    const remaining = this.partPreview?.newPrincipal ?? this.getPrincipalOutstanding();
     return {
       label: 'New Principal Balance',
       amount: Math.max(remaining, 0),
@@ -718,7 +769,10 @@ export class PaymentEntryComponent implements OnInit, OnChanges {
       const principalPortion = Math.max(amount - interestPortion, 0);
       return { interestPortion, principalPortion };
     }
-    return { interestPortion: 0, principalPortion: Math.min(amount, this.getPrincipalOutstanding()) };
+    return {
+      interestPortion: this.partPreview?.interestAmount ?? 0,
+      principalPortion: this.partPreview?.principalAmount ?? 0
+    };
   }
 
   getQuickAmountOptions(): { label: string; amount: number; description: string }[] {
@@ -793,7 +847,7 @@ export class PaymentEntryComponent implements OnInit, OnChanges {
         icon: 'insights',
         label: amount > 0 ? 'Principal will reduce' : 'Enter amount to project balance',
         helper: amount > 0
-          ? `Projected balance ${this.formatCurrency(Math.max(this.getPrincipalOutstanding() - amount, 0))}`
+          ? `Projected balance ${this.formatCurrency(this.partPreview?.newPrincipal ?? this.getPrincipalOutstanding())}`
           : 'Helps lower future interest',
         status: amount > 0 ? 'ok' : 'warn'
       });
@@ -859,10 +913,7 @@ export class PaymentEntryComponent implements OnInit, OnChanges {
     this.isLoading = true;
 
     const paymentTypeLabel = this.paymentType === 'PART_PAYMENT' ? 'Part Payment' : 'Interest Payment';
-    const paymentDateRaw = this.paymentForm.get('paymentDate')?.value;
-    const paymentDateTime = typeof paymentDateRaw === 'string' && paymentDateRaw.includes('T')
-      ? paymentDateRaw
-      : `${paymentDateRaw}T00:00:00`;
+    const paymentDateTime = toPaymentDateTime(this.paymentForm.get('paymentDate')?.value);
 
     const waiverDue = applyRebate ? this.getWaiverInterestDueDateForApi() : null;
     const waiverFlag: 'Yes' | 'No' = applyRebate ? 'Yes' : 'No';
@@ -871,6 +922,7 @@ export class PaymentEntryComponent implements OnInit, OnChanges {
       customerId: this.customerId,
       paymentAmount: Number(this.paymentForm.get('paymentAmount')?.value),
       paymentType: this.paymentType as 'PART_PAYMENT' | 'INTEREST_PAYMENT',
+      paymentMode: this.paymentForm.get('paymentMode')?.value,
       paymentDate: paymentDateTime,
       rebateAmount: applyRebate ? rebateAmount : null,
       rebateReason: applyRebate ? rebateReason : null,
@@ -883,6 +935,11 @@ export class PaymentEntryComponent implements OnInit, OnChanges {
     this.personalService.payPartPaymentAndInterestAmount(apiPayload).subscribe({
       next: (res: any) => {
         this.isLoading = false;
+        const code = res?.code ?? 200;
+        if (code !== 200 && code !== 201) {
+          this.toastService.showError(res?.message || 'Failed to process payment. Please try again.');
+          return;
+        }
         this.isPaymentProcessed = true;
         const result = {
           ...apiPayload,
